@@ -1,0 +1,286 @@
+1) За допомогою цього запиту ми можемо аналізувати динаміку створення акаунтів, активність користувачів за листами (відправлення, відкриття, переходи), а також оцінювати поведінку в категоріях, таких як інтервал відправлення, верифікація акаунтів і статус підписки. Дані дозволять порівнювати активність між країнами, визначати ключові ринки, сегментувати користувачів за різними параметрами. 
+
+
+
+
+WITH account_metrics AS (
+    -- Метрики створення акаунтів
+    SELECT
+        s.date AS date,
+        sp.country,
+        a.send_interval,
+        a.is_verified,
+        a.is_unsubscribed,
+        COUNT(DISTINCT a.id) AS account_cnt,
+        0 AS sent_msg,
+        0 AS open_msg,
+        0 AS visit_msg
+    FROM `data-analytics-mate.DA.account` a
+    JOIN `data-analytics-mate.DA.account_session` acs
+        ON a.id = acs.account_id
+    JOIN `data-analytics-mate.DA.session` s
+        ON acs.ga_session_id = s.ga_session_id
+    JOIN `data-analytics-mate.DA.session_params` sp
+        ON s.ga_session_id = sp.ga_session_id
+    GROUP BY
+        s.date,
+        sp.country,
+        a.send_interval,
+        a.is_verified,
+        a.is_unsubscribed
+),
+
+
+email_metrics AS (
+    -- Метрики по листах
+    SELECT
+        DATE_ADD(s.date, INTERVAL es.sent_date  DAY) AS sent_day,
+        sp.country,
+        a.send_interval,
+        a.is_verified,
+        a.is_unsubscribed,
+        0 AS account_cnt,
+        COUNT(DISTINCT es.id_message) AS sent_msg,
+        COUNT(DISTINCT eo.id_message) AS open_msg,
+        COUNT(DISTINCT ev.id_message) AS visit_msg
+    FROM `data-analytics-mate.DA.email_sent` es
+    JOIN `data-analytics-mate.DA.account` a
+        ON es.id_account = a.id
+    JOIN `data-analytics-mate.DA.account_session` acs
+        ON a.id = acs.account_id
+    JOIN `data-analytics-mate.DA.session` s
+        ON acs.ga_session_id = s.ga_session_id
+    JOIN `data-analytics-mate.DA.session_params` sp
+        ON s.ga_session_id = sp.ga_session_id
+    LEFT JOIN `data-analytics-mate.DA.email_open` eo
+        ON es.id_message = eo.id_message
+    LEFT JOIN `data-analytics-mate.DA.email_visit` ev
+        ON es.id_message = ev.id_message
+    GROUP BY
+        DATE_ADD(s.date, INTERVAL es.sent_date  DAY),
+        sp.country,
+        a.send_interval,
+        a.is_verified,
+        a.is_unsubscribed
+),
+
+
+union_metrics AS (
+    SELECT * FROM account_metrics
+    UNION ALL
+    SELECT * FROM email_metrics
+),
+
+
+country_totals AS (
+    SELECT
+        country,
+        SUM(account_cnt) AS total_country_account_cnt,
+        SUM(sent_msg) AS total_country_sent_cnt
+    FROM union_metrics
+    GROUP BY country
+),
+
+
+ranked_country AS (
+    SELECT
+        country,
+        total_country_account_cnt,
+        total_country_sent_cnt,
+        RANK() OVER (
+            ORDER BY total_country_account_cnt DESC
+        ) AS rank_total_country_account_cnt,
+        RANK() OVER (
+            ORDER BY total_country_sent_cnt DESC
+        ) AS rank_total_country_sent_cnt
+    FROM country_totals
+)
+
+
+SELECT
+    um.date,
+    um.country,
+    um.send_interval,
+    um.is_verified,
+    um.is_unsubscribed,
+    um.account_cnt,
+    um.sent_msg,
+    um.open_msg,
+    um.visit_msg,
+    rc.total_country_account_cnt,
+    rc.total_country_sent_cnt,
+    rc.rank_total_country_account_cnt,
+    rc.rank_total_country_sent_cnt
+FROM union_metrics um
+JOIN ranked_country rc
+    ON um.country = rc.country
+WHERE
+    rc.rank_total_country_account_cnt <= 10
+    OR rc.rank_total_country_sent_cnt <= 10
+ORDER BY
+    um.date,
+    um.country;
+
+
+
+
+
+
+
+2) Тут ми отримуємо данні які  показують суму доходу з відповідних пристроїв, поруч також виводяться загальний дохід, його частка від загального доходу, кількість акаунтів і сесій для кожного континенту. 
+
+WITH
+  continent_session_cnt AS (
+    SELECT
+      continent,
+      COUNT(DISTINCT ga_session_id) AS session_cnt
+    FROM `data-analytics-mate.DA.session_params` AS sp
+    GROUP BY continent
+  ),
+  revenue_continent AS (
+    SELECT
+      continent,
+      SUM(pr.price) AS revenue,
+      SUM(CASE WHEN sp.device = 'mobile' THEN (pr.price) ELSE 0 END)
+        AS revenue_from_mobile,
+      SUM(CASE WHEN sp.device = 'desktop' THEN (pr.price) ELSE 0 END)
+        AS revenue_from_desktop
+    FROM `data-analytics-mate.DA.order` AS o
+    JOIN `data-analytics-mate.DA.product` AS pr
+      ON o.item_id = pr.item_id
+    JOIN `data-analytics-mate.DA.session` AS s
+      ON o.ga_session_id = s.ga_session_id
+    JOIN `data-analytics-mate.DA.session_params` AS sp
+      ON s.ga_session_id = sp.ga_session_id
+    GROUP BY continent
+  ),
+  account_cnt_continent AS (
+    SELECT
+      continent,
+      COUNT(DISTINCT ac.id) AS acount_cnt,
+      COUNT(DISTINCT CASE WHEN ac.is_verified = 1 THEN ac.id END)
+        AS verified_account
+    FROM `data-analytics-mate.DA.account` AS ac
+    JOIN `data-analytics-mate.DA.account_session` AS acs
+      ON ac.id = acs.account_id
+    JOIN `data-analytics-mate.DA.session_params` AS sp
+      ON sp.ga_session_id = acs.ga_session_id
+    GROUP BY continent
+  ),
+  revenue_with_total AS (
+    SELECT
+      continent,
+      revenue,
+      revenue_from_mobile,
+      revenue_from_desktop,
+      SUM(revenue) OVER () AS total_revenue,
+      (revenue / SUM(revenue) OVER ()) * 100 AS percent_revenue_from_total
+    FROM revenue_continent
+  )
+SELECT
+  revenue_with_total.continent,
+  revenue_with_total.revenue,
+  revenue_with_total.revenue_from_mobile,
+  revenue_with_total.revenue_from_desktop,
+  revenue_with_total.percent_revenue_from_total,
+  account_cnt_continent.acount_cnt,
+  account_cnt_continent.verified_account,
+  continent_session_cnt.session_cnt
+FROM revenue_with_total
+LEFT JOIN account_cnt_continent
+  ON revenue_with_total.continent = account_cnt_continent.continent
+LEFT JOIN continent_session_cnt
+  ON account_cnt_continent.continent = continent_session_cnt.continent
+
+
+
+
+
+
+
+
+3) Далі отримуємо Топ-10 клієнтів за прибутком + частка в загальному прибутку
+Це нам дає розуміння наскільки прибуток залежить від вузького кола клієнтів.
+
+WITH customer_totals AS (
+  SELECT
+    Customer_ID,
+    Customer_Name,
+    Segment,
+    COUNT(DISTINCT Order_ID) AS orders,
+    SUM(Sales)               AS sales,
+    SUM(Profit)              AS profit
+  FROM `your_project.your_dataset.orders`
+  GROUP BY Customer_ID, Customer_Name, Segment
+)
+SELECT
+  Customer_Name,
+  Segment,
+  orders,
+  ROUND(sales, 0)  AS sales,
+  ROUND(profit, 0) AS profit,
+  ROUND(SAFE_DIVIDE(profit, SUM(profit) OVER ()) * 100, 2) AS share_of_total_profit_pct
+FROM customer_totals
+ORDER BY profit DESC
+LIMIT 10;
+
+
+
+
+
+
+
+4) Топ-3 найприбутковіших і найзбитковіших товарів у кожній категорії
+тобто конкретні продукти, на які варто звернути увагу.
+
+WITH product_totals AS (
+  SELECT
+    Category,
+    Product_Name,
+    SUM(Sales)  AS sales,
+    SUM(Profit) AS profit
+  FROM `your_project.your_dataset.orders`
+  GROUP BY Category, Product_Name
+),
+ranked AS (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (PARTITION BY Category ORDER BY profit DESC) AS rank_best,
+    ROW_NUMBER() OVER (PARTITION BY Category ORDER BY profit ASC)  AS rank_worst
+  FROM product_totals
+)
+SELECT
+  Category,
+  Product_Name,
+  ROUND(sales, 0)  AS sales,
+  ROUND(profit, 0) AS profit,
+  IF(rank_best <= 3, 'top profit', 'top loss') AS bucket
+FROM ranked
+WHERE rank_best <= 3 OR rank_worst <= 3
+ORDER BY Category, profit DESC;
+
+
+
+
+
+
+
+
+
+
+5)   Прибутковість підкатегорій: де ми втрачаємо гроші
+   Інсайт: які підкатегорії продаються багато, але приносять збиток.
+
+SELECT
+  Category,
+  Sub_Category,
+  ROUND(SUM(Sales), 0) AS sales,
+  ROUND(SUM(Profit), 0) AS profit,
+  ROUND(SAFE_DIVIDE(SUM(Profit), SUM(Sales)) * 100, 1) AS margin_pct,
+  ROUND(AVG(Discount) * 100, 1) AS avg_discount_pct
+FROM `your_project.your_dataset.orders`
+GROUP BY Category, Sub_Category
+ORDER BY profit ASC;
+
+
+
